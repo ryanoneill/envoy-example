@@ -41,7 +41,9 @@ data:
                           dynamic_module_config:
                             name: envoy_filter
                           filter_name: example_filter
-                          filter_config: '{"header_name": "x-envoy-dynamic-module", "header_value": "hello-from-rust"}'
+                          filter_config:
+                            "@type": type.googleapis.com/google.protobuf.StringValue
+                            value: '{"header_name": "x-envoy-dynamic-module", "header_value": "hello-from-rust"}'
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
