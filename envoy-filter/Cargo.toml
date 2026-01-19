@@ -10,8 +10,22 @@ crate-type = ["cdylib"]
 [dependencies]
 # SDK version must match the Envoy version (v1.37.0)
 envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "v1.37.0" }
+
+# Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+# Kubernetes client for peer discovery
+kube = { version = "0.98", default-features = false, features = ["client", "rustls-tls"] }
+k8s-openapi = { version = "0.24", features = ["v1_32"] }
+
+# Async runtime for background tasks
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+
+# Utilities
+parking_lot = "0.12"
+tracing = "0.1"
+thiserror = "2"
 
 [profile.release]
 lto = true

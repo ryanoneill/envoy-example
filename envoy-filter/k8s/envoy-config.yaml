@@ -40,10 +40,21 @@ data:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
                           dynamic_module_config:
                             name: envoy_filter
-                          filter_name: example_filter
+                          filter_name: ratelimit_filter
                           filter_config:
                             "@type": type.googleapis.com/google.protobuf.StringValue
-                            value: '{"header_name": "x-envoy-dynamic-module", "header_value": "hello-from-rust"}'
+                            value: |
+                              {
+                                "namespace": "default",
+                                "label_selector": "ratelimit-peer=true",
+                                "gossip_port": 8472,
+                                "requests_per_window": 100,
+                                "window_seconds": 60,
+                                "auth_header": "authorization",
+                                "user_id_path": "sub",
+                                "gossip_interval_ms": 500,
+                                "peer_discovery_interval_secs": 30
+                              }
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
