@@ -1,5 +1,5 @@
 # Build stage for the Rust dynamic module
-FROM rust:1.83-bookworm AS builder
+FROM rust:1.85-bookworm AS builder
 
 # Install clang for bindgen
 RUN apt-get update && apt-get install -y clang libclang-dev && rm -rf /var/lib/apt/lists/*
