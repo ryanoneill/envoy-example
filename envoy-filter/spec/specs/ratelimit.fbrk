@@ -1,0 +1,529 @@
+// Distributed Rate Limiter Specification
+// Using G-Counter CRDT for conflict-free distributed counting
+
+module ratelimit
+
+// =============================================================================
+// Type Definitions
+// =============================================================================
+
+// Basic refined types
+type NodeId = String where self.len() > 0
+type UserId = String where self.len() > 0
+type Count = Int where self >= 0
+type Timestamp = Int where self >= 0
+type Duration = Int where self > 0
+type Port = Int where self > 0 and self <= 65535
+
+// Configuration types
+type RateLimitConfig {
+    namespace: String,
+    label_selector: String,
+    gossip_port: Port,
+    requests_per_window: Count,
+    window_seconds: Duration,
+    auth_header: String,
+    user_id_path: Option<String>,
+    gossip_interval_ms: Duration,
+    peer_discovery_interval_secs: Duration,
+} where self.requests_per_window > 0 and self.window_seconds > 0
+
+// G-Counter: A grow-only counter CRDT
+// Each node maintains its own count, total is sum of all nodes
+type GCounter {
+    counts: Map<NodeId, Count>,
+}
+
+// Time-windowed counter wrapping a G-Counter
+type WindowedCounter {
+    counter: GCounter,
+    window_start: Timestamp,
+    window_duration: Duration,
+}
+
+// Per-user rate limit state
+type UserRateLimit {
+    user_id: UserId,
+    counter: WindowedCounter,
+}
+
+// Network address for gossip peers
+type PeerAddress {
+    ip: String,
+    port: Port,
+}
+
+// Gossip message for state synchronization
+type GossipMessage {
+    sender_id: NodeId,
+    window_timestamp: Timestamp,
+    users: Map<UserId, GCounter>,
+}
+
+// Rate limit check result
+enum RateLimitResult {
+    Allowed { remaining: Count },
+    Exceeded { limit: Count, retry_after: Duration },
+}
+
+// Errors
+enum RateLimitError {
+    MissingAuthHeader,
+    InvalidAuthHeader,
+    UserIdExtractionFailed,
+}
+
+enum GossipError {
+    IoError,
+    SerializationError,
+    MessageTooLarge,
+}
+
+enum PeerDiscoveryError {
+    KubernetesApiError,
+    NoSelfIp,
+}
+
+// =============================================================================
+// State Definition
+// =============================================================================
+
+state RateLimitSystem {
+    // Our node identity
+    node_id: NodeId,
+
+    // Configuration
+    config: RateLimitConfig,
+
+    // Per-user rate limit counters
+    users: Map<UserId, UserRateLimit>,
+
+    // Known peer nodes for gossip
+    peers: Set<PeerAddress>,
+
+    // Current timestamp (for window management)
+    current_time: Timestamp,
+
+    // Invariant: All counters have valid window durations
+    invariant "window durations match config" {
+        forall user_id, rate_limit in self.users =>
+            rate_limit.counter.window_duration == self.config.window_seconds
+    }
+
+    // Invariant: G-Counter counts are non-negative
+    invariant "counter counts are non-negative" {
+        forall user_id, rate_limit in self.users =>
+            forall node_id, count in rate_limit.counter.counter.counts =>
+                count >= 0
+    }
+
+    // Invariant: Our node has an entry when we increment
+    invariant "local increments recorded" {
+        forall user_id, rate_limit in self.users =>
+            rate_limit.counter.counter.counts.contains_key(self.node_id) or
+            gcounter_value(rate_limit.counter.counter) == 0
+    }
+}
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
+
+// Calculate total value of a G-Counter
+fn gcounter_value(counter: GCounter) -> Count {
+    counter.counts.values().sum()
+}
+
+// Check if window has expired
+fn window_expired(counter: WindowedCounter, current_time: Timestamp) -> Bool {
+    current_time >= counter.window_start + counter.window_duration
+}
+
+// Calculate time remaining in window
+fn time_remaining(counter: WindowedCounter, current_time: Timestamp) -> Duration {
+    max(0, (counter.window_start + counter.window_duration) - current_time)
+}
+
+// =============================================================================
+// Actions (State Transitions)
+// =============================================================================
+
+// Increment the rate limit counter for a user
+action increment(user_id: UserId) -> Count
+    requires { user_id.len() > 0 }
+    ensures {
+        // The count increases by 1 for this node
+        let old_count = match users.get(user_id) {
+            Some(rl) => gcounter_value(rl.counter.counter),
+            None => 0
+        };
+        let new_count = gcounter_value(users'[user_id].counter.counter);
+        new_count == old_count + 1 or window_expired(users[user_id].counter, current_time)
+    }
+    ensures {
+        // Result equals the new total count
+        result == gcounter_value(users'[user_id].counter.counter)
+    }
+
+// Check rate limit without incrementing
+action check_limit(user_id: UserId) -> RateLimitResult
+    requires { user_id.len() > 0 }
+    ensures {
+        // State is unchanged
+        users' == users
+    }
+    ensures {
+        let count = match users.get(user_id) {
+            Some(rl) => gcounter_value(rl.counter.counter),
+            None => 0
+        };
+        match result {
+            Allowed { remaining } =>
+                count <= config.requests_per_window and
+                remaining == config.requests_per_window - count,
+            Exceeded { limit, retry_after } =>
+                count > config.requests_per_window and
+                limit == config.requests_per_window
+        }
+    }
+
+// Merge gossip data from another node (CRDT merge operation)
+action merge_gossip(message: GossipMessage) -> Result<(), GossipError>
+    requires { message.sender_id != node_id }
+    ensures {
+        // G-Counter merge takes max per node (monotonic)
+        forall user_id, remote_counter in message.users =>
+            forall node_id, remote_count in remote_counter.counts =>
+                let local_count = users'.get(user_id)
+                    .map(|rl| rl.counter.counter.counts.get(node_id).unwrap_or(0))
+                    .unwrap_or(0);
+                local_count >= remote_count
+    }
+    ensures {
+        // Merge is idempotent: merging same message twice has no additional effect
+        result is Ok
+    }
+
+// Discover peers via Kubernetes API
+action discover_peers() -> Result<Set<PeerAddress>, PeerDiscoveryError>
+    ensures {
+        match result {
+            Ok(discovered) =>
+                // Self is excluded from peer list
+                forall peer in discovered => peer.ip != node_id,
+            Err(_) =>
+                // On error, peers unchanged
+                peers' == peers
+        }
+    }
+
+// Broadcast state to all peers
+action broadcast_gossip() -> Result<(), GossipError>
+    requires { peers.len() > 0 }
+    ensures {
+        // Local state unchanged by broadcast
+        users' == users
+    }
+
+// Clean up expired entries
+action cleanup_expired() -> Count
+    ensures {
+        // Only removes entries with expired windows and zero count
+        forall user_id in users.keys() =>
+            users'.contains_key(user_id) or
+            (window_expired(users[user_id].counter, current_time) and
+             gcounter_value(users[user_id].counter.counter) == 0)
+    }
+    ensures {
+        // Result is number of entries removed
+        result == users.len() - users'.len()
+    }
+
+// =============================================================================
+// CRDT Properties (Formal Guarantees)
+// =============================================================================
+
+// G-Counter merge is commutative
+property "merge commutativity" {
+    forall a: GCounter, b: GCounter =>
+        merge(a, b) == merge(b, a)
+}
+
+// G-Counter merge is associative
+property "merge associativity" {
+    forall a: GCounter, b: GCounter, c: GCounter =>
+        merge(merge(a, b), c) == merge(a, merge(b, c))
+}
+
+// G-Counter merge is idempotent
+property "merge idempotency" {
+    forall a: GCounter =>
+        merge(a, a) == a
+}
+
+// G-Counter value is monotonically increasing (within a window)
+property "monotonic value" {
+    always {
+        forall user_id in users.keys() =>
+            not window_expired(users[user_id].counter, current_time) implies
+            gcounter_value(users'[user_id].counter.counter) >=
+            gcounter_value(users[user_id].counter.counter)
+    }
+}
+
+// Eventual consistency: all nodes converge to same value
+property "eventual consistency" {
+    eventually {
+        // After gossip quiesces, all nodes agree on counts
+        forall node_a, node_b in cluster_nodes =>
+            forall user_id in all_user_ids =>
+                node_a.users[user_id].counter.counter ==
+                node_b.users[user_id].counter.counter
+    }
+}
+
+// =============================================================================
+// Scenarios
+// =============================================================================
+
+scenario "single user rate limiting" {
+    given {
+        config = RateLimitConfig {
+            requests_per_window: 100,
+            window_seconds: 60,
+            // ... other fields
+        }
+        users = {}
+        user_id = "user-123"
+    }
+    when {
+        count = increment(user_id)
+    }
+    then {
+        count == 1
+        users.contains_key(user_id)
+    }
+}
+
+scenario "rate limit exceeded" {
+    given {
+        config = RateLimitConfig { requests_per_window: 5, window_seconds: 60 }
+        // Pre-populate with 5 requests
+        users = { "user-123": UserRateLimit { counter: counter_with_value(5) } }
+    }
+    when {
+        result = check_limit("user-123")
+    }
+    then {
+        result is Exceeded
+        result.limit == 5
+    }
+
+    alt "under limit" when {
+        users = { "user-123": UserRateLimit { counter: counter_with_value(3) } }
+    } {
+        then {
+            result is Allowed
+            result.remaining == 2
+        }
+    }
+}
+
+scenario "distributed increment" {
+    given {
+        node_id = "node-1"
+        users = {}
+        user_id = "user-abc"
+    }
+    when {
+        // Node 1 increments
+        count1 = increment(user_id)
+        // Receive gossip from node 2 (which also incremented)
+        gossip = GossipMessage {
+            sender_id: "node-2",
+            users: { "user-abc": GCounter { counts: { "node-2": 1 } } }
+        }
+        merge_result = merge_gossip(gossip)
+    }
+    then {
+        // Total count reflects both nodes
+        gcounter_value(users[user_id].counter.counter) == 2
+        users[user_id].counter.counter.counts["node-1"] == 1
+        users[user_id].counter.counter.counts["node-2"] == 1
+    }
+}
+
+scenario "concurrent increments resolve correctly" {
+    given {
+        // Two nodes start with same state
+        node_1_state = { "user-a": counter_with_value(0) }
+        node_2_state = { "user-a": counter_with_value(0) }
+    }
+    when {
+        // Both nodes increment concurrently
+        node_1_state["user-a"] = increment_on_node("node-1", "user-a")
+        node_2_state["user-a"] = increment_on_node("node-2", "user-a")
+        // Then exchange gossip
+        merge(node_1_state, node_2_state)
+        merge(node_2_state, node_1_state)
+    }
+    then {
+        // Both nodes agree on count = 2
+        gcounter_value(node_1_state["user-a"]) == 2
+        gcounter_value(node_2_state["user-a"]) == 2
+    }
+}
+
+scenario "window expiration resets counter" {
+    given {
+        users = { "user-123": UserRateLimit {
+            counter: WindowedCounter {
+                counter: GCounter { counts: { "node-1": 50 } },
+                window_start: 0,
+                window_duration: 60
+            }
+        }}
+        current_time = 0
+    }
+    when {
+        // Advance time past window
+        current_time = 61
+        count = increment("user-123")
+    }
+    then {
+        // Counter was reset, new count is 1
+        count == 1
+    }
+}
+
+scenario "peer discovery finds other envoy pods" {
+    given {
+        node_id = "10.0.0.1"
+        config = RateLimitConfig {
+            namespace: "default",
+            label_selector: "app=envoy",
+            gossip_port: 8472
+        }
+        peers = {}
+    }
+    when {
+        result = discover_peers()
+    }
+    then {
+        result is Ok
+        // Self is not in peer list
+        forall peer in result.unwrap() => peer.ip != "10.0.0.1"
+    }
+
+    alt "kubernetes api unavailable" {
+        when {
+            // Simulate API failure
+            kubernetes_api_available = false
+            result = discover_peers()
+        }
+        then {
+            result is Err(KubernetesApiError)
+            // System continues in standalone mode
+            peers' == peers
+        }
+    }
+}
+
+scenario "gossip broadcast sends state to peers" {
+    given {
+        node_id = "node-1"
+        peers = { PeerAddress { ip: "10.0.0.2", port: 8472 } }
+        users = { "user-a": counter_with_value(5) }
+    }
+    when {
+        result = broadcast_gossip()
+    }
+    then {
+        result is Ok
+        // Local state unchanged
+        users' == users
+    }
+
+    alt "no peers available" when { peers = {} } {
+        then {
+            // Gracefully handles empty peer list
+            result is Ok
+        }
+    }
+}
+
+// =============================================================================
+// Quality Requirements (Non-Functional)
+// =============================================================================
+
+quality performance "rate limit check latency" {
+    metric: latency,
+    scale: p99,
+    target: < 1ms,
+    constraint: < 5ms,
+    applies_to: action check_limit,
+    measurement: per_request,
+}
+
+quality performance "increment latency" {
+    metric: latency,
+    scale: p99,
+    target: < 1ms,
+    constraint: < 5ms,
+    applies_to: action increment,
+    measurement: per_request,
+}
+
+quality performance "gossip merge latency" {
+    metric: latency,
+    scale: p99,
+    target: < 10ms,
+    constraint: < 50ms,
+    applies_to: action merge_gossip,
+}
+
+quality reliability "rate limit availability" {
+    metric: uptime,
+    target: >= 99.9%,
+    measurement: monthly,
+    applies_to: state RateLimitSystem,
+}
+
+quality reliability "graceful degradation" {
+    metric: degraded_operation,
+    target: 100%,
+    description: "System must continue operating in single-node mode if peer discovery fails",
+    applies_to: action discover_peers,
+}
+
+quality scalability "concurrent users" {
+    metric: unique_users,
+    target: >= 100000,
+    description: "Support at least 100K unique users per rate limit window",
+    applies_to: state RateLimitSystem,
+}
+
+quality scalability "peer nodes" {
+    metric: cluster_size,
+    target: >= 10,
+    constraint: <= 50,
+    description: "Support 10-50 Envoy nodes per cluster",
+}
+
+quality scalability "gossip convergence time" {
+    metric: convergence_time,
+    scale: p95,
+    target: < 5s,
+    description: "95% of state changes propagate to all nodes within 5 seconds",
+}
+
+quality security "rate limit bypass prevention" {
+    metric: bypass_rate,
+    target: < 0.1%,
+    description: "Less than 0.1% of requests should bypass rate limiting due to gossip lag",
+}
+
+quality maintainability "code test coverage" {
+    metric: test_coverage,
+    target: >= 80%,
+}
